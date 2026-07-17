@@ -40,6 +40,18 @@ function isAutoModel(modelId: string | undefined): boolean {
   return lower === AUTO_MODEL_ID || lower.startsWith(`${AUTO_MODEL_ID}:`);
 }
 
+// Agent harnesses (pi, opencode, Continue.dev) key session identity off the
+// response `model` string. Echoing the upstream provider's model id means a
+// same-group provider failover — or any auto-routed model switch — looks like
+// a model change to the client and can reset its session. With this flag on,
+// every /chat/completions response (and stream chunk) echoes back exactly the
+// id the client requested ('auto' when omitted); the real route stays visible
+// in X-Routed-Via.
+export function isEchoRequestedModelEnabled(): boolean {
+  const raw = process.env.FREELLMAPI_ECHO_REQUESTED_MODEL?.trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'on';
+}
+
 // Constant-time string comparison for the unified API key. Plain `===` leaks
 // length and per-character timing, which a network attacker could in principle
 // use to recover the key one byte at a time.
@@ -1000,6 +1012,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
 
   const { model: requestedModel, temperature, top_p, stream } = parsed.data;
   const requestedModelLabel = requestedModel ?? 'auto';
+  const echoRequestedModel = isEchoRequestedModelEnabled();
   // Agent-tolerant knob normalization (#200): max_tokens <= 0 means "no
   // limit" in several clients → unset; tool_choice 'any' is OpenAI's
   // 'required'; tool definitions get their 'function' type re-defaulted.
@@ -1515,6 +1528,17 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
         let usageChunk: unknown = null;
         let lastMeta: { id?: string; model?: string; created?: number } = {};
 
+        // Echo-requested-model rewrite (see isEchoRequestedModelEnabled): only
+        // frames that already carry a `model` field are stamped — error frames
+        // and [DONE] pass through untouched. Applied at the two emission
+        // points (writeChunk + held preamble flush) so passthrough chunks,
+        // mkChunk frames, and the re-emitted usage frame all agree.
+        const echoModel = (c: unknown): unknown => {
+          if (echoRequestedModel && c && typeof c === 'object' && 'model' in (c as Record<string, unknown>)) {
+            (c as Record<string, unknown>).model = requestedModelLabel;
+          }
+          return c;
+        };
         const flushHeaders = () => {
           if (headerSent) return;
           ttfbMs = Date.now() - start;
@@ -1524,7 +1548,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           res.setHeader('X-Routed-Via', `${route.platform}/${route.modelId}`);
           setFallbackHeaders(res, attempt, attemptLog);
           headerSent = true;
-          for (const p of preamble) res.write(`data: ${JSON.stringify(p)}\n\n`);
+          for (const p of preamble) res.write(`data: ${JSON.stringify(echoModel(p))}\n\n`);
           preamble.length = 0;
         };
         const mkChunk = (delta: Record<string, unknown>, finish: string | null) => ({
@@ -1534,7 +1558,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           model: lastMeta.model ?? route.modelId,
           choices: [{ index: 0, delta, finish_reason: finish }],
         });
-        const writeChunk = (c: unknown) => res.write(`data: ${JSON.stringify(c)}\n\n`);
+        const writeChunk = (c: unknown) => res.write(`data: ${JSON.stringify(echoModel(c))}\n\n`);
 
         try {
           const gen = route.provider.streamChatCompletion(
@@ -1862,6 +1886,12 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
         }
         // Normalize array-shaped message.content to a string on the way out (#166).
         const outboundBody = sanitizeResponse(normalizeOutboundContent(result));
+        // Echo-requested-model (see isEchoRequestedModelEnabled). Set before the
+        // cache store below so a replayed HIT carries the same stable id — safe
+        // because the cache key already includes the requested model.
+        if (echoRequestedModel && outboundBody) {
+          outboundBody.model = requestedModelLabel;
+        }
         res.setHeader('X-FreeLLM-Cache', cacheKey ? 'MISS' : 'OFF');
         res.json(outboundBody);
 
