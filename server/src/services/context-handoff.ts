@@ -2,6 +2,12 @@ import type { ChatMessage } from '@freellmapi/shared/types.js';
 import { contentToString } from '../lib/content.js';
 
 export type ContextHandoffMode = 'off' | 'on_model_switch';
+export type ContextHandoffSummarizer = 'concat' | 'llm';
+
+// Async summary producer injected by the route layer (see
+// services/handoff-summarizer.ts) so this module stays free of router/provider
+// imports and unit tests can stub it without touching the network.
+export type LlmSummarizer = (messages: ChatMessage[]) => Promise<string | null>;
 
 type TrimmedMessage = { role: string; content: string };
 
@@ -9,6 +15,10 @@ type SessionContext = {
   lastModelKey?: string;
   recentMessages: TrimmedMessage[];
   updatedAt: number;
+  // LLM summary cache, valid for exactly one incoming-message count: a burst
+  // of failover attempts (or repeated switches) within the same turn reuses it
+  // instead of paying another summarizer call.
+  llmSummary?: { text: string; uptoCount: number };
 };
 
 const MAX_RECENT_MESSAGES = 12;
@@ -17,10 +27,13 @@ const MAX_CONTENT_PER_MSG = 500;
 const SESSION_TTL_MS = 3 * 60 * 60 * 1000;
 const MAX_STORE_SIZE = 500;
 
-// (MAX_HANDOFF_CHARS chars + ~400 overhead chars) / 4 chars-per-token — conservative upper bound.
-// Exported so proxy.ts can pad the routing token estimate to account for the injected message
-// before routeRequest() runs its context-window and TPM checks.
-export const HANDOFF_MAX_TOKENS = Math.ceil((MAX_HANDOFF_CHARS + 400) / 4);
+// (MAX_HANDOFF_CHARS chars + overhead) / 4 chars-per-token — conservative upper bound.
+// Overhead = the fixed handoff wrapper text (~420 chars incl. model keys) plus the
+// '…[truncated]' marker a capped summary gains; 600 keeps the bound valid at the
+// exact MAX_HANDOFF_CHARS boundary. Exported so proxy.ts can pad the routing token
+// estimate to account for the injected message before routeRequest() runs its
+// context-window and TPM checks.
+export const HANDOFF_MAX_TOKENS = Math.ceil((MAX_HANDOFF_CHARS + 600) / 4);
 
 const store = new Map<string, SessionContext>();
 
@@ -28,6 +41,18 @@ export function getContextHandoffMode(): ContextHandoffMode {
   const raw = process.env.FREELLMAPI_CONTEXT_HANDOFF?.trim().toLowerCase();
   return raw === 'on_model_switch' ? 'on_model_switch' : 'off';
 }
+
+// 'llm' generates the handoff summary with an auto-routed model call instead
+// of the mechanical concat below; any failure still falls back to concat, so
+// the handoff never blocks on the summarizer.
+export function getContextHandoffSummarizer(): ContextHandoffSummarizer {
+  const raw = process.env.FREELLMAPI_CONTEXT_HANDOFF_SUMMARIZER?.trim().toLowerCase();
+  return raw === 'llm' ? 'llm' : 'concat';
+}
+
+// Below this many estimated conversation tokens the concat summary already
+// carries everything — skip the summarizer call and its latency/quota cost.
+const MIN_LLM_SUMMARY_TOKENS = 2000;
 
 // Slice without cutting through a surrogate pair. A bare String.slice can
 // leave a lone high surrogate when it lands mid astral-plane char (emoji etc.),
@@ -99,6 +124,33 @@ function buildSummary(messages: TrimmedMessage[]): string {
     : joined;
 }
 
+// LLM summary when configured, viable and cached-or-obtainable; concat
+// otherwise. The LLM path never throws through to the caller and its result
+// is bounded to the same MAX_HANDOFF_CHARS budget the concat summary obeys,
+// so HANDOFF_MAX_TOKENS stays a valid upper bound either way.
+async function resolveSummary(
+  ctx: SessionContext,
+  messages: ChatMessage[],
+  llmSummarizer: LlmSummarizer | undefined,
+): Promise<string> {
+  if (getContextHandoffSummarizer() === 'llm' && llmSummarizer) {
+    const estimatedTokens = Math.ceil(messages.reduce((n, m) => n + contentToString(m.content).length, 0) / 4);
+    if (estimatedTokens >= MIN_LLM_SUMMARY_TOKENS) {
+      if (ctx.llmSummary && ctx.llmSummary.uptoCount === messages.length) {
+        return ctx.llmSummary.text;
+      }
+      const text = await llmSummarizer(messages);
+      if (text) {
+        const bounded = text.length > MAX_HANDOFF_CHARS ? safeSlice(text, MAX_HANDOFF_CHARS) + '\n…[truncated]' : text;
+        ctx.llmSummary = { text: bounded, uptoCount: messages.length };
+        ctx.updatedAt = Date.now();
+        return bounded;
+      }
+    }
+  }
+  return buildSummary(ctx.recentMessages);
+}
+
 // True when a prior successful model is on record for this session, i.e. the
 // next request *could* trigger a handoff. proxy.ts uses this to skip padding
 // the routing token estimate on turns where injection is impossible (every
@@ -108,13 +160,17 @@ export function hasPriorModel(sessionKey: string): boolean {
   return !!store.get(sessionKey)?.lastModelKey;
 }
 
-export function maybeInjectContextHandoff(params: {
+export async function maybeInjectContextHandoff(params: {
   mode: ContextHandoffMode;
   sessionKey: string;
   messages: ChatMessage[];
   selectedModelKey: string;
-}): { messages: ChatMessage[]; injected: boolean; injectedTokens: number } {
-  const { mode, sessionKey, messages, selectedModelKey } = params;
+  // Only consulted when getContextHandoffSummarizer() is 'llm'; wired by the
+  // route layer to services/handoff-summarizer.ts. A null/failed summary falls
+  // back to the concat summary below.
+  llmSummarizer?: LlmSummarizer;
+}): Promise<{ messages: ChatMessage[]; injected: boolean; injectedTokens: number }> {
+  const { mode, sessionKey, messages, selectedModelKey, llmSummarizer } = params;
   if (mode === 'off' || !sessionKey) return { messages, injected: false, injectedTokens: 0 };
 
   const ctx = store.get(sessionKey);
@@ -131,7 +187,7 @@ export function maybeInjectContextHandoff(params: {
   });
   if (alreadyPresent) return { messages, injected: false, injectedTokens: 0 };
 
-  const summary = buildSummary(ctx.recentMessages);
+  const summary = await resolveSummary(ctx, messages, llmSummarizer);
   const handoffContent = [
     'FreeLLMAPI context handoff:',
     `You are taking over an ongoing conversation from another model (${ctx.lastModelKey} → ${selectedModelKey}).`,

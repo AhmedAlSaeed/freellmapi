@@ -168,7 +168,7 @@ interface PanelAnswer {
   usage?: TokenUsage;
 }
 
-interface CallOutcome {
+export interface CallOutcome {
   ok: boolean;
   route?: RouteResult;
   text?: string;
@@ -196,12 +196,16 @@ function addUsage(a: TokenUsage, b: TokenUsage | undefined): TokenUsage {
  * WHICH model is tried: a pinned-model closure for a panel slot (never
  * substitutes), or the auto-router for the judge (falls over across the chain).
  */
-async function runModelCall(
+export async function runModelCall(
   getRoute: (skipKeys: Set<string>, skipModels: Set<number>) => RouteResult | null,
   messages: ChatMessage[],
   options: CompletionOptions,
   estimatedTokens: number,
   maxAttempts: number,
+  // Request-log tag (the pinned_model analytics column). Fusion's own calls
+  // keep the 'fusion' tag; other internal callers (context-handoff summarizer)
+  // pass their own so their traffic stays attributable.
+  logTag: string = FUSION_TAG,
 ): Promise<CallOutcome> {
   const skipKeys = new Set<string>();
   const skipModels = new Set<number>();
@@ -228,7 +232,7 @@ async function runModelCall(
 
       if (!text && !hasToolCalls) {
         // Empty completion — fail over like the main proxy path does.
-        logRequest(route.platform, route.modelId, route.keyId, 'error', 0, 0, Date.now() - startedAt, 'empty completion (fusion)', null, FUSION_TAG);
+        logRequest(route.platform, route.modelId, route.keyId, 'error', 0, 0, Date.now() - startedAt, `empty completion (${logTag})`, null, logTag);
         skipKeys.add(`${route.platform}:${route.modelId}:${route.keyId}`);
         setCooldown(route.platform, route.modelId, route.keyId, getCooldownDurationForLimit(route.platform, route.modelId, route.keyId, { rpd: route.rpdLimit, tpd: route.tpdLimit }));
         recordRateLimitHit(route.modelDbId);
@@ -240,7 +244,7 @@ async function runModelCall(
       recordRequest(route.platform, route.modelId, route.keyId);
       recordTokens(route.platform, route.modelId, route.keyId, usage.total_tokens);
       recordSuccess(route.modelDbId);
-      logRequest(route.platform, route.modelId, route.keyId, 'success', usage.prompt_tokens ?? 0, usage.completion_tokens ?? 0, Date.now() - startedAt, null, null, FUSION_TAG);
+      logRequest(route.platform, route.modelId, route.keyId, 'success', usage.prompt_tokens ?? 0, usage.completion_tokens ?? 0, Date.now() - startedAt, null, null, logTag);
       return {
         ok: true,
         route,
@@ -251,7 +255,7 @@ async function runModelCall(
       };
     } catch (err: any) {
       const safe = sanitizeProviderErrorMessage(err?.message);
-      logRequest(route.platform, route.modelId, route.keyId, 'error', 0, 0, Date.now() - startedAt, safe, null, FUSION_TAG);
+      logRequest(route.platform, route.modelId, route.keyId, 'error', 0, 0, Date.now() - startedAt, safe, null, logTag);
       lastError = safe;
 
       if (isRetryableError(err)) {
